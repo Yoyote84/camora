@@ -35,12 +35,17 @@ class UvcAudioSource(
         fun hasPermission(context: Context): Boolean =
             ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
 
-        /** The USB audio input that belongs to a capture card, if one is plugged in. */
+        /** Only USB devices that Android exposes as actual recording sources are eligible. */
         fun findUsbInput(context: Context): AudioDeviceInfo? {
-            val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-            return am.getDevices(AudioManager.GET_DEVICES_INPUTS).firstOrNull {
-                it.type == AudioDeviceInfo.TYPE_USB_DEVICE || it.type == AudioDeviceInfo.TYPE_USB_HEADSET
-            }
+            val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            return audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS)
+                .filter { device ->
+                    device.isSource &&
+                        (device.type == AudioDeviceInfo.TYPE_USB_DEVICE ||
+                            device.type == AudioDeviceInfo.TYPE_USB_HEADSET)
+                }
+                .sortedBy { if (it.type == AudioDeviceInfo.TYPE_USB_DEVICE) 0 else 1 }
+                .firstOrNull()
         }
     }
 }

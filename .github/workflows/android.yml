@@ -2,8 +2,9 @@ name: Android build
 
 on:
   push:
-    branches: [main]
+    branches: [main, "fix/usb-audio-monitor-retry"]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
