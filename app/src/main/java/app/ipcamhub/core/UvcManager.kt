@@ -40,8 +40,10 @@ object UvcManager {
 
     private val main = Handler(Looper.getMainLooper())
     private var helper: ICameraHelper? = null
+    @Volatile
     private var current: UsbDevice? = null
     private var selecting = false
+    @Volatile
     private var cameraOpen = false
     private var preview: SurfaceTexture? = null
     private val extraSurfaces = mutableListOf<Surface>()
@@ -51,6 +53,10 @@ object UvcManager {
     /** The card's modes are only readable while the camera is open, so they are remembered. */
     private var knownSizes: List<Size> = emptyList()
     private var lastTried: String? = null
+
+    /** The composite USB device whose UVC camera is currently open. Its USB permission also
+     * authorises opening the separate UAC audio interface on the same capture card. */
+    fun currentUsbDevice(): UsbDevice? = current?.takeIf { cameraOpen }
 
     /** Android refuses USB access to a capture card unless the app holds the CAMERA permission. */
     fun hasCameraPermission(): Boolean =

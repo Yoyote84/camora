@@ -1,5 +1,8 @@
 # Changelog
 
+## Unreleased
+- Route USB capture-card audio explicitly to a real USB recording source and the phone's built-in speaker; validate Android routing, AudioRecord/AudioTrack initialization, and negotiate fallback PCM formats.
+
 ## 1.0.0 (first release)
 
 **Cameras and capture cards**

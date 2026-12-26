@@ -8,9 +8,8 @@ import android.media.AudioManager
 import androidx.core.content.ContextCompat
 
 /**
- * Records the sound of a capture card. HDMI capture cards show up on Android as a separate USB audio
- * input next to the video interface; [CardAudio] captures it once and this hands the sound to an
- * [AudioEncoder] for recording and streaming, while the speaker can listen to the same capture.
+ * Records the sound of a capture card. [CardAudio] reads its separate USB Audio Class interface
+ * directly and shares the same PCM with the preview speaker loopback and this AAC encoder.
  */
 class UvcAudioSource(
     private val context: Context,
@@ -35,12 +34,17 @@ class UvcAudioSource(
         fun hasPermission(context: Context): Boolean =
             ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
 
-        /** The USB audio input that belongs to a capture card, if one is plugged in. */
+        /** Only USB devices that Android exposes as actual recording sources are eligible. */
         fun findUsbInput(context: Context): AudioDeviceInfo? {
-            val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-            return am.getDevices(AudioManager.GET_DEVICES_INPUTS).firstOrNull {
-                it.type == AudioDeviceInfo.TYPE_USB_DEVICE || it.type == AudioDeviceInfo.TYPE_USB_HEADSET
-            }
+            val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            return audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS)
+                .filter { device ->
+                    device.isSource &&
+                        (device.type == AudioDeviceInfo.TYPE_USB_DEVICE ||
+                            device.type == AudioDeviceInfo.TYPE_USB_HEADSET)
+                }
+                .sortedBy { if (it.type == AudioDeviceInfo.TYPE_USB_DEVICE) 0 else 1 }
+                .firstOrNull()
         }
     }
 }

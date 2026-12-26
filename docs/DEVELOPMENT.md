@@ -46,7 +46,7 @@ Measured on one Samsung phone:
 - Needs the `CAMERA` permission, and the kernel UVC driver must be released first (`UvcManager` does both).
 - 1280x720 MJPEG delivers a full 60 fps. Larger MJPEG modes, 1080p included, deliver only about 8 fps on that phone although the card is fine on a PC. Auto mode therefore picks 720p60.
 - Uncompressed (YUY2) modes deliver their listed rate (720x480@30, 1280x720@10); 1080p is only 5 fps because of USB 2 bandwidth.
-- The card's sound arrives as a separate USB audio input (48 kHz stereo). Digital silence usually means the source was quiet.
+- The card's sound is a separate USB Audio Class (UAC) interface on the same composite USB device as video. Camora opens it with the same UsbManager permission and reads PCM using the vendored libuac/libusb isochronous path; the preview speaker loopback and AAC encoder share one capture. Digital silence usually means the source was quiet.
 
 ## Measuring
 
