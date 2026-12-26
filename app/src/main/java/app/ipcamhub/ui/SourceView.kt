@@ -39,6 +39,7 @@ import app.ipcamhub.core.RtspOptions
 import app.ipcamhub.core.UvcManager
 import app.ipcamhub.data.CameraConfig
 import app.ipcamhub.data.SourceType
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 
@@ -173,10 +174,18 @@ fun SourceView(
             status = if (uvc.opened) null else uvc.message
             if (uvc.opened && uvc.height > 0) ratio = uvc.width.toFloat() / uvc.height
         }
-        // The card's sound on the phone speaker, while sound is on for this view.
-        DisposableEffect(cam.id, sound && cam.audio) {
-            val monitor = if (sound && cam.audio) app.ipcamhub.core.CardAudioMonitor(context).takeIf { it.start() } else null
-            onDispose { monitor?.stop() }
+        // USB audio may be enumerated a little later than the UVC video interface.
+        // Keep retrying while this preview is audible, instead of giving up after one failed lookup.
+        LaunchedEffect(cam.id, sound, cam.audio, uvc.opened) {
+            if (sound && cam.audio && uvc.opened) {
+                val monitor = app.ipcamhub.core.CardAudioMonitor(context)
+                try {
+                    while (isActive && !monitor.start()) delay(1_000)
+                    if (isActive) awaitCancellation()
+                } finally {
+                    monitor.stop()
+                }
+            }
         }
         val measured by UvcManager.measuredFps.collectAsState()
         LaunchedEffect(measured, uvc.opened) { fps = if (uvc.opened) measured.toFloat() else 0f }
