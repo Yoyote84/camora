@@ -10,7 +10,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
-    <!-- Sound from a capture card (a USB audio input) is read through the microphone API. -->
+    <!-- Kept for the microphone foreground-service declaration; capture-card loopback reads UAC directly over USB. -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <!-- Android only gives access to a USB video class device (a capture card) to apps that hold CAMERA. -->
     <uses-permission android:name="android.permission.CAMERA" />
