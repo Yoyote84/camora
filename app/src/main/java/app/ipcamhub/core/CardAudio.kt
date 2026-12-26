@@ -1,230 +1,209 @@
 package app.ipcamhub.core
 
 import android.content.Context
+import android.hardware.usb.UsbDeviceConnection
+import android.hardware.usb.UsbManager
 import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
-import android.media.AudioRecord
 import android.media.AudioTrack
-import android.media.MediaRecorder
 import android.util.Log
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.TimeUnit
+import kotlin.math.abs
 
 /**
- * One capture of the capture card's sound (a USB audio input), shared by everything that needs it:
- * the recorder/streamer ([UvcAudioSource]) and the phone speaker ([CardAudioMonitor]).
- * The UAC audio input is managed by Android's audio HAL, independently of the UVC video interface.
+ * One direct USB Audio Class capture shared by preview loopback and the AAC encoder.
+ *
+ * Unlike AudioRecord, this opens the already-authorised composite USB device and reads its UAC
+ * isochronous endpoint through libuac/libusb. That is the same acquisition path used by nExt Camera.
+ * PCM callbacks are moved off libusb's event thread before AudioTrack or MediaCodec can block.
  */
 object CardAudio {
     private const val TAG = "CardAudio"
 
     fun interface Listener {
-        /** Called on the capture thread with 16-bit PCM. [ptsUs] uses the same clock as video frames. */
+        /** Called on Camora's PCM worker with signed 16-bit little-endian PCM. */
         fun onPcm(pcm: ByteArray, size: Int, rate: Int, channels: Int, ptsUs: Long)
     }
 
-    private data class PcmFormat(val rate: Int, val channels: Int) {
-        val inputMask: Int
-            get() = if (channels == 2) AudioFormat.CHANNEL_IN_STEREO else AudioFormat.CHANNEL_IN_MONO
-    }
+    private data class PcmBlock(
+        val pcm: ByteArray,
+        val rate: Int,
+        val channels: Int,
+        val ptsUs: Long,
+    )
 
     private val listeners = CopyOnWriteArrayList<Listener>()
-    private var record: AudioRecord? = null
-    private var thread: Thread? = null
+    private val callbackLock = Any()
+    private val pcmQueue = ArrayBlockingQueue<PcmBlock>(64)
+    private val nativeCallback = NativeUacCallback()
+    private val nativeBridge by lazy { NativeUacBridge() }
 
     @Volatile
-    private var running = false
+    private var usbConnection: UsbDeviceConnection? = null
 
-    /** Loudest sample since the last time it was read (0..32767). */
+    @Volatile
+    private var dispatchRunning = false
+
+    private var dispatchThread: Thread? = null
+
+    /** Loudest sample since the last time it was read (0..32768). */
     @Volatile
     var levelPeak = 0
         private set
 
-    /** Starts delivering sound to [listener]. False when there is no usable USB input or no permission. */
+    /**
+     * Starts delivering sound to [listener]. The caller must have selected/opened the UVC device;
+     * its UsbManager permission is reused for the audio interface of that same composite device.
+     */
     @Synchronized
     fun add(context: Context, listener: Listener): Boolean {
-        if (!UvcAudioSource.hasPermission(context)) {
-            Log.w(TAG, "RECORD_AUDIO permission is not granted")
+        if (listeners.contains(listener)) return true
+        if (usbConnection != null) {
+            listeners.addIfAbsent(listener)
+            return true
+        }
+
+        val device = UvcManager.currentUsbDevice()
+        if (device == null) {
+            Log.w(TAG, "UVC capture device is not open yet; USB audio loopback will retry")
             return false
         }
-        if (record == null) {
-            val device = UvcAudioSource.findUsbInput(context)
-            if (device == null) {
-                Log.w(TAG, "no USB audio input source is exposed by Android")
-                return false
-            }
-            if (!open(device)) return false
+
+        val usbManager = context.applicationContext.getSystemService(Context.USB_SERVICE) as UsbManager
+        if (!usbManager.hasPermission(device)) {
+            Log.w(TAG, "Android has not granted USB permission for the capture card")
+            return false
         }
+
+        val connection = try {
+            usbManager.openDevice(device)
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not open the capture card for UAC audio", e)
+            null
+        } ?: return false
+
         listeners.addIfAbsent(listener)
-        return true
+        startDispatcher()
+        return try {
+            val format = nativeBridge.nativeStart(connection.fileDescriptor, nativeCallback)
+            check(format != null && format.size >= 2 && format[0] > 0 && format[1] in 1..2) {
+                "Native USB Audio Class driver could not start"
+            }
+            usbConnection = connection
+            Log.i(TAG, "Direct USB audio loopback active: ${format[0]} Hz, ${format[1]} channel(s)")
+            true
+        } catch (e: Throwable) {
+            Log.e(TAG, "Direct USB Audio Class startup failed", e)
+            listeners.remove(listener)
+            runCatching { nativeBridge.nativeStop() }
+            stopDispatcherIfUnused()
+            connection.close()
+            false
+        }
     }
 
     @Synchronized
     fun remove(listener: Listener) {
         listeners.remove(listener)
-        if (listeners.isEmpty()) close()
+        // Wait for a callback that was already in progress before the caller releases its encoder
+        // or AudioTrack. The worker checks membership again before each callback.
+        synchronized(callbackLock) { }
+        if (listeners.isEmpty()) closeSession()
     }
 
-    @android.annotation.SuppressLint("MissingPermission") // checked in add()
-    private fun open(device: AudioDeviceInfo): Boolean {
-        // USB capture cards commonly expose 48 kHz stereo. Try progressively simpler UAC PCM modes
-        // rather than assuming the first advertised format is accepted by the phone's audio HAL.
-        val rates = device.sampleRates.toSet()
-        val channels = device.channelCounts.toSet()
-        val candidateRates = listOf(48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025, 8_000)
-        val candidates = candidateRates.flatMap { rate ->
-            listOf(2, 1)
-                .filter { count ->
-                    (rates.isEmpty() || rate in rates) && (channels.isEmpty() || count in channels)
-                }
-                .map { count -> PcmFormat(rate, count) }
+    /** Called by JNI. It must stay fast: libusb's event thread must never block on playback/encoding. */
+    internal fun enqueueNativePcm(pcm: ByteArray, sampleRate: Int, channels: Int) {
+        if (!dispatchRunning || listeners.isEmpty() || pcm.isEmpty()) return
+        val durationUs = pcm.size.toLong() / (2L * channels) * 1_000_000L / sampleRate
+        val block = PcmBlock(
+            pcm = pcm,
+            rate = sampleRate,
+            channels = channels,
+            ptsUs = System.nanoTime() / 1_000L - durationUs,
+        )
+        if (!pcmQueue.offer(block)) {
+            // Keep latency bounded: discard the oldest block instead of building a delayed backlog.
+            pcmQueue.poll()
+            pcmQueue.offer(block)
+            Log.w(TAG, "PCM consumer fell behind; discarded one old audio block")
         }
-
-        for (format in candidates) {
-            val minBuffer = AudioRecord.getMinBufferSize(
-                format.rate, format.inputMask, AudioFormat.ENCODING_PCM_16BIT
-            )
-            if (minBuffer <= 0) {
-                Log.d(TAG, "unsupported USB PCM format: ${format.rate} Hz, ${format.channels} ch")
-                continue
-            }
-
-            val recordBuffer = maxOf(minBuffer * 2, format.rate * format.channels * 2 / 10)
-            val candidate = try {
-                AudioRecord.Builder()
-                    // DEFAULT allows the platform USB audio policy to select the external UAC input.
-                    .setAudioSource(MediaRecorder.AudioSource.DEFAULT)
-                    .setAudioFormat(
-                        AudioFormat.Builder()
-                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                            .setSampleRate(format.rate)
-                            .setChannelMask(format.inputMask)
-                            .build()
-                    )
-                    .setBufferSizeInBytes(recordBuffer)
-                    .build()
-            } catch (e: Exception) {
-                Log.w(TAG, "AudioRecord creation failed for ${format.rate} Hz/${format.channels} ch", e)
-                null
-            } ?: continue
-
-            if (candidate.state != AudioRecord.STATE_INITIALIZED) {
-                Log.w(TAG, "AudioRecord not initialized for ${format.rate} Hz/${format.channels} ch")
-                candidate.release()
-                continue
-            }
-
-            // setPreferredDevice is only a preference. Check its return and then inspect the
-            // actual routed device after recording has started.
-            if (!candidate.setPreferredDevice(device)) {
-                Log.w(TAG, "Android rejected USB input route to ${device.productName}")
-                candidate.release()
-                continue
-            }
-
-            try {
-                candidate.startRecording()
-            } catch (e: Exception) {
-                Log.w(TAG, "AudioRecord could not start for ${format.rate} Hz/${format.channels} ch", e)
-                candidate.release()
-                continue
-            }
-            if (candidate.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
-                Log.w(TAG, "AudioRecord did not enter RECORDSTATE_RECORDING")
-                runCatching { candidate.stop() }
-                candidate.release()
-                continue
-            }
-
-            val routed = candidate.routedDevice
-            if (routed != null && routed.id != device.id) {
-                Log.w(TAG, "wrong input route: requested ${device.productName}, actual ${routed.productName}")
-                runCatching { candidate.stop() }
-                candidate.release()
-                continue
-            }
-
-            Log.i(
-                TAG,
-                "USB capture active: ${device.productName}, ${format.rate} Hz, ${format.channels} ch; " +
-                    "actual input route=${routed?.productName ?: "not reported"}"
-            )
-            record = candidate
-            running = true
-
-            val chunkBytes = maxOf(minBuffer, format.rate * format.channels * 2 / 50) // at least 20 ms
-            thread = Thread({
-                val buffer = ByteArray(chunkBytes)
-                var chunks = 0
-                while (running) {
-                    val count = candidate.read(buffer, 0, buffer.size, AudioRecord.READ_BLOCKING)
-                    if (count < 0) {
-                        Log.e(TAG, "USB AudioRecord.read failed: $count")
-                        break
-                    }
-                    if (count == 0) continue
-
-                    var peak = 0
-                    var index = 0
-                    while (index + 1 < count) {
-                        val sample = kotlin.math.abs(
-                            ((buffer[index + 1].toInt() shl 8) or (buffer[index].toInt() and 0xff))
-                                .toShort().toInt()
-                        )
-                        if (sample > peak) peak = sample
-                        index += 2
-                    }
-                    if (peak > levelPeak) levelPeak = peak
-                    if (++chunks % 250 == 0) {
-                        Log.d(TAG, "USB audio PCM peak ${takeLevel()} / 32767")
-                    }
-
-                    val ptsUs = System.nanoTime() / 1000 -
-                        count / (2L * format.channels) * 1_000_000L / format.rate
-                    for (listener in listeners) {
-                        try {
-                            listener.onPcm(buffer, count, format.rate, format.channels, ptsUs)
-                        } catch (e: Exception) {
-                            Log.e(TAG, "USB audio listener failed", e)
-                        }
-                    }
-                }
-                if (running) {
-                    Log.e(TAG, "USB audio capture thread stopped unexpectedly")
-                    running = false
-                }
-            }, "card-audio").apply {
-                isDaemon = true
-                start()
-            }
-            return true
-        }
-
-        Log.e(TAG, "no compatible USB PCM input format could be opened")
-        return false
     }
 
     fun takeLevel(): Int = levelPeak.also { levelPeak = 0 }
 
-    private fun close() {
-        running = false
-        val activeThread = thread
-        try {
-            record?.stop() // unblocks a pending READ_BLOCKING
-        } catch (_: Exception) {
+    private fun startDispatcher() {
+        if (dispatchThread?.isAlive == true) return
+        pcmQueue.clear()
+        dispatchRunning = true
+        dispatchThread = Thread({
+            while (dispatchRunning || pcmQueue.isNotEmpty()) {
+                val block = try {
+                    pcmQueue.poll(100, TimeUnit.MILLISECONDS)
+                } catch (_: InterruptedException) {
+                    null
+                } ?: continue
+
+                updatePeak(block.pcm)
+                for (listener in listeners) {
+                    synchronized(callbackLock) {
+                        if (listeners.contains(listener)) {
+                            try {
+                                listener.onPcm(
+                                    block.pcm,
+                                    block.pcm.size,
+                                    block.rate,
+                                    block.channels,
+                                    block.ptsUs,
+                                )
+                            } catch (e: Exception) {
+                                Log.e(TAG, "USB audio listener failed", e)
+                            }
+                        }
+                    }
+                }
+            }
+        }, "camora-usb-audio").apply {
+            isDaemon = true
+            start()
         }
-        if (activeThread != null && activeThread !== Thread.currentThread()) {
-            activeThread.join(500)
+    }
+
+    private fun updatePeak(pcm: ByteArray) {
+        var peak = 0
+        var index = 0
+        while (index + 1 < pcm.size) {
+            val sample = ((pcm[index + 1].toInt() shl 8) or (pcm[index].toInt() and 0xff))
+                .toShort().toInt()
+            peak = maxOf(peak, abs(sample))
+            index += 2
         }
-        thread = null
-        record?.release()
-        record = null
-        Log.i(TAG, "USB audio capture stopped")
+        if (peak > levelPeak) levelPeak = peak
+    }
+
+    private fun stopDispatcherIfUnused() {
+        if (listeners.isNotEmpty()) return
+        dispatchRunning = false
+        dispatchThread?.join(500)
+        dispatchThread = null
+        pcmQueue.clear()
+    }
+
+    private fun closeSession() {
+        // Stop UAC transfers before closing UsbDeviceConnection: libuac wraps its file descriptor.
+        runCatching { nativeBridge.nativeStop() }
+            .onFailure { Log.w(TAG, "Error stopping native USB audio", it) }
+        stopDispatcherIfUnused()
+        usbConnection?.close()
+        usbConnection = null
+        Log.i(TAG, "Direct USB audio loopback stopped")
     }
 }
 
-/** Plays capture-card sound through the phone's built-in speaker, not a USB loopback/sink. */
+/** Plays capture-card PCM through the phone speaker while the same PCM remains available to encoders. */
 class CardAudioMonitor(private val context: Context) : CardAudio.Listener {
     @Volatile
     private var track: AudioTrack? = null
@@ -245,16 +224,24 @@ class CardAudioMonitor(private val context: Context) : CardAudio.Listener {
 
     override fun onPcm(pcm: ByteArray, size: Int, rate: Int, channels: Int, ptsUs: Long) {
         val output = track ?: runCatching { build(rate, channels) }
-            .onFailure { Log.e("CardAudio", "could not initialize audio playback", it) }
+            .onFailure { Log.e("CardAudio", "Could not initialise loopback speaker", it) }
             .getOrNull()
             ?.also { track = it }
             ?: return
 
-        val written = output.write(pcm, 0, size, AudioTrack.WRITE_BLOCKING)
+        val written = try {
+            output.write(pcm, 0, size, AudioTrack.WRITE_BLOCKING)
+        } catch (e: Exception) {
+            Log.e("CardAudio", "AudioTrack loopback write failed", e)
+            AudioTrack.ERROR_INVALID_OPERATION
+        }
         if (written < 0) {
-            Log.e("CardAudio", "AudioTrack.write failed: $written")
+            Log.e("CardAudio", "AudioTrack loopback write failed: $written")
+            if (track === output) track = null
+            runCatching { output.stop() }
+            output.release()
         } else if (written != size) {
-            Log.w("CardAudio", "partial AudioTrack write: $written / $size bytes")
+            Log.w("CardAudio", "Partial loopback write: $written / $size bytes")
         }
     }
 
@@ -284,25 +271,22 @@ class CardAudioMonitor(private val context: Context) : CardAudio.Listener {
 
         if (output.state != AudioTrack.STATE_INITIALIZED) {
             output.release()
-            error("AudioTrack is not initialized")
+            error("AudioTrack is not initialised")
         }
 
         val speaker = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).firstOrNull {
             it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER && it.isSink
         }
-        if (speaker != null) {
-            if (!output.setPreferredDevice(speaker)) {
-                Log.w("CardAudio", "Android rejected built-in speaker output routing")
-            }
-        } else {
-            Log.w("CardAudio", "built-in speaker not listed; using Android's default audio output")
+        if (speaker != null && !output.setPreferredDevice(speaker)) {
+            Log.w("CardAudio", "Android rejected the built-in speaker preference")
         }
 
         output.play()
         val routed = output.routedDevice
         Log.i(
             "CardAudio",
-            "playback active at $rate Hz/$channels ch; actual output route=${routed?.productName ?: "not reported"}"
+            "USB audio loopback playback active at $rate Hz/$channels ch; " +
+                "actual output route=${routed?.productName ?: "not reported"} (type=${routed?.type})"
         )
         return output
     }
