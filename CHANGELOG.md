@@ -1,7 +1,7 @@
 # Changelog
 
 ## Unreleased
-- Retry USB capture-card audio monitoring until Android exposes the USB audio input, instead of silently giving up after the first lookup.
+- Route USB capture-card audio explicitly to a real USB recording source and the phone's built-in speaker; validate Android routing, AudioRecord/AudioTrack initialization, and negotiate fallback PCM formats.
 
 ## 1.0.0 (first release)
 
