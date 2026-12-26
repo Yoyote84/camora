@@ -118,7 +118,7 @@ val extractUvcLibusb by tasks.registering {
                 val entry = found[abi] ?: throw GradleException(
                     "UVCAndroid AAR does not contain a libusb shared library for $abi"
                 )
-                val destination = uvcLibusbOutput.get().file("$abi/${entry.name.substringAfterLast('/')}").get().asFile
+                val destination = File(uvcLibusbOutput.get().asFile, "$abi/${entry.name.substringAfterLast('/')}")
                 destination.parentFile.mkdirs()
                 archive.getInputStream(entry).use { input ->
                     destination.outputStream().use { output -> input.copyTo(output) }
