@@ -130,7 +130,7 @@ private fun AppRoot() {
     LaunchedEffect(Unit) {
         if (Build.VERSION.SDK_INT >= 33) notifications.launch(Manifest.permission.POST_NOTIFICATIONS)
     }
-    // A capture card's sound is read through the microphone API, so that permission is needed once.
+    // The microphone permission is retained for the foreground-service declaration; card audio itself is read directly over USB UAC.
     val context = LocalContext.current
     val cameras by Hub.repo.cameras.collectAsState(initial = emptyList())
     val micPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
