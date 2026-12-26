@@ -12,7 +12,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /** Something that produces video (and sound) and renders it into encoders. */
@@ -82,7 +84,7 @@ class RtspEncodeSource(
                     val w = format?.width?.takeIf { it > 0 } ?: 1920
                     val h = format?.height?.takeIf { it > 0 } ?: 1080
                     val fps = format?.frameRate?.takeIf { it > 0 }?.toInt() ?: 30
-                    android.util.Log.i("RtspEncodeSource", "tracks: ${w}x$h@$fps audio=$hasAudio, starting encoder")
+                    android.util.Log.i("RtspEncodeSource", "tracks: ${w}x${h}@$fps audio=$hasAudio, starting encoder")
                     val e = VideoEncoder(w, h, fps, sink, quality)
                     encoder = e
                     p.setVideoSurface(e.inputSurface)
@@ -216,15 +218,30 @@ class UvcEncodeSource(
         UvcManager.start(context)
         job = scope.launch {
             val s = UvcManager.state.first { it.opened && it.width > 0 }
-            // The capture card's sound is a separate USB audio device; it needs the microphone permission.
-            val audioDevice = if (audio && UvcAudioSource.hasPermission(context)) UvcAudioSource.findUsbInput(context) else null
-            sink.onTracks(audioDevice != null)
+
+            // USB UAC is captured directly through UsbManager/libusb. It is intentionally not
+            // gated on AudioManager.findUsbInput() or RECORD_AUDIO: Android may not expose this
+            // capture-card interface as a conventional audio input at all.
+            sink.onTracks(audio)
+
             val e = VideoEncoder(s.width, s.height, s.fps.takeIf { it > 0 } ?: 30, sink, quality)
             encoder = e
             UvcManager.addSurface(e.inputSurface)
-            if (audioDevice != null) {
-                val a = UvcAudioSource(context, sink)
-                if (a.start()) audioSource = a else android.util.Log.w("UvcEncodeSource", "audio capture failed")
+
+            if (audio) {
+                // Use the exact same UAC PCM stream as the live speaker loopback. CardAudio
+                // fans the blocks out to this AAC encoder and to CardAudioMonitor when both run.
+                val source = UvcAudioSource(context, sink)
+                while (isActive && !source.start()) {
+                    android.util.Log.w("UvcEncodeSource", "USB UAC audio start failed; retrying")
+                    delay(500)
+                }
+                if (isActive) {
+                    audioSource = source
+                    android.util.Log.i("UvcEncodeSource", "USB UAC audio recording connected")
+                } else {
+                    source.stop()
+                }
             }
         }
     }
