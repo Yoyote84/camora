@@ -1,4 +1,5 @@
 import java.util.Properties
+import java.util.zip.ZipFile
 
 plugins {
     alias(libs.plugins.android.application)
@@ -29,8 +30,13 @@ android {
         versionCode = 10000
         versionName = "1.0.0"
         ndk {
-            // The UVC library ships native code for four ABIs. Keep real phones and the emulator.
+            // UVCAndroid and the USB audio loopback use these same packaged native ABIs.
             abiFilters += listOf("arm64-v8a", "x86_64")
+        }
+        externalNativeBuild {
+            cmake {
+                arguments += "-DUVC_LIBUSB_DIR=${layout.buildDirectory.dir("generated/uvc-libusb").get().asFile.absolutePath}"
+            }
         }
     }
 
@@ -72,6 +78,60 @@ android {
         resources {
             excludes += setOf("META-INF/INDEX.LIST", "META-INF/DEPENDENCIES")
         }
+    }
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
+        }
+    }
+}
+
+// Reuse the exact libusb shared object already shipped by UVCAndroid. libuac
+// links against this binary, so we do not load a second USB stack in-process.
+val uvcLibusbOutput = layout.buildDirectory.dir("generated/uvc-libusb")
+val extractUvcLibusb by tasks.registering {
+    outputs.dir(uvcLibusbOutput)
+    doLast {
+        val artifacts = configurations.getByName("fullDebugRuntimeClasspath")
+            .resolvedConfiguration.resolvedArtifacts
+        val uvcAar = artifacts.firstOrNull {
+            it.moduleVersion.id.group == "com.herohan" &&
+                it.name.equals("UVCAndroid", ignoreCase = true)
+        }?.file ?: throw GradleException("Could not resolve the UVCAndroid AAR needed by native USB audio")
+
+        ZipFile(uvcAar).use { archive ->
+            val entries = archive.entries()
+            val found = mutableMapOf<String, java.util.zip.ZipEntry>()
+            while (entries.hasMoreElements()) {
+                val entry = entries.nextElement()
+                for (abi in listOf("arm64-v8a", "x86_64")) {
+                    if (entry.isDirectory || !entry.name.startsWith("jni/$abi/")) continue
+                    val filename = entry.name.substringAfterLast('/').lowercase()
+                    if (filename.endsWith(".so") && filename.contains("usb") && !filename.contains("uvc")) {
+                        found[abi] = entry
+                    }
+                }
+            }
+
+            for (abi in listOf("arm64-v8a", "x86_64")) {
+                val entry = found[abi] ?: throw GradleException(
+                    "UVCAndroid AAR does not contain a libusb shared library for $abi"
+                )
+                val destination = uvcLibusbOutput.get().file("$abi/${entry.name.substringAfterLast('/')}").get().asFile
+                destination.parentFile.mkdirs()
+                archive.getInputStream(entry).use { input ->
+                    destination.outputStream().use { output -> input.copyTo(output) }
+                }
+                logger.lifecycle("Using UVCAndroid libusb for $abi: ${destination.name}")
+            }
+        }
+    }
+}
+
+tasks.configureEach {
+    if (name.startsWith("configureCMake") || name.startsWith("buildCMake")) {
+        dependsOn(extractUvcLibusb)
     }
 }
 
