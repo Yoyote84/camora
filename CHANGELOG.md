@@ -1,5 +1,8 @@
 # Changelog
 
+## Unreleased
+- Retry USB capture-card audio monitoring until Android exposes the USB audio input, instead of silently giving up after the first lookup.
+
 ## 1.0.0 (first release)
 
 **Cameras and capture cards**
