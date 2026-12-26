@@ -210,7 +210,7 @@ std::unique_ptr<const uac::uac_audio_config_uncompressed> selectPcmConfig(
             // AudioTrack and Camora's existing AAC encoder.
             if (config->bBitResolution < 16 || config->bBitResolution > 32 ||
                 config->bSubframeSize < 2 || config->bSubframeSize > 4 ||
-                config->bNrChannels != channels) {
+                config->bChannelCount != channels) {
                 continue;
             }
 
