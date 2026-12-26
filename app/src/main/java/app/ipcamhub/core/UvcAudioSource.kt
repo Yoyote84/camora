@@ -8,9 +8,8 @@ import android.media.AudioManager
 import androidx.core.content.ContextCompat
 
 /**
- * Records the sound of a capture card. HDMI capture cards show up on Android as a separate USB audio
- * input next to the video interface; [CardAudio] captures it once and this hands the sound to an
- * [AudioEncoder] for recording and streaming, while the speaker can listen to the same capture.
+ * Records the sound of a capture card. [CardAudio] reads its separate USB Audio Class interface
+ * directly and shares the same PCM with the preview speaker loopback and this AAC encoder.
  */
 class UvcAudioSource(
     private val context: Context,
